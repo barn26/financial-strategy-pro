@@ -9,6 +9,26 @@ var P_CUSH="Подушка безпеки",P_INV="Вкладення (депоз
 
 function fz(){if(!Array.isArray(S.freeze))S.freeze=[];return S.freeze;}
 function frozen(){return fz().filter(function(f){return f.active;}).reduce(function(s,f){return s+f.amount;},0);}
+/* комісія за переказ на рахунок подушки: відсоток + фіксована сума (за замовчуванням 1% + 5 ₴), можна змінити в налаштуваннях і в діалозі */
+function feeRule(){
+ var p=S.settings.cushFeePct,f=S.settings.cushFeeFix;
+ return{pct:(p===undefined||p===null||p==="")?1:(Number(p)||0),fix:(f===undefined||f===null||f==="")?5:(Number(f)||0)};
+}
+function feeOf(x){var r=feeRule();return x>0?Math.round((x*r.pct/100+r.fix)*100)/100:0;}
+function feeRuleText(){var r=feeRule();return(r.pct?r.pct+"%":"")+((r.pct&&r.fix)?" + ":"")+(r.fix?r.fix+" ₴":"")||"без комісії";}
+function ensureFeeCat(){
+ var c="Комісії";
+ try{
+  if(S.cats&&S.cats.expense&&S.cats.expense.indexOf(c)<0&&!(typeof DEF_EXP!=="undefined"&&DEF_EXP.indexOf(c)>=0))S.cats.expense.push(c);
+  if(S.cats&&S.cats.needs&&S.cats.needs.indexOf(c)<0)S.cats.needs.push(c); /* банківська комісія — не «бажання» */
+ }catch(e){}
+ return c;
+}
+function recordFee(from,fee,memo){
+ if(!(fee>0.004))return;
+ var f=Math.round(fee*100)/100;
+ S.transactions.push({id:uid(),type:"expense",amount:f,amt:-f,date:today(),category:ensureFeeCat(),accountId:from,memo:memo||"Комісія за переказ на рахунок подушки",group:"expense"});
+}
 function cushId(){var id=(typeof S!=="undefined"&&S&&S.settings)?S.settings.cushAccId:null;return(id&&account(id))?id:null;}
 function frozenBy(p){return fz().filter(function(f){return f.active&&f.purpose===p;}).reduce(function(s,f){return s+f.amount;},0)+((p===P_CUSH&&cushId())?accountBalance(cushId()):0);}
 function addD(ds,n){var d=new Date(ds+"T00:00:00");d.setDate(d.getDate()+n);return fmtDate(d);}
@@ -96,8 +116,13 @@ function plan(inc,hyp){
  else purpose=P_INV;
  var capGoal=false;
  if(isFinite(gap)&&amountF>gap){amountF=Math.floor(Math.max(0,gap)/10)*10;capGoal=true;}
- var after=free-amountF-debtAmt;
- return{A:A,st:st,mi:mi,H:H,live:live,low:low,free:free,room:room,afford:afford,manual:manual,stageBase:stageBase,base:base,
+ var feeP=0;
+ if(purpose===P_CUSH&&cushId()){ /* комісія за переказ списується додатково: враховуємо її в обмеженні «вистачить на життя» */
+  if(!low&&isFinite(room)){while(amountF>0&&amountF+feeOf(amountF)>room+0.001)amountF-=10;if(amountF<0)amountF=0;}
+  feeP=feeOf(amountF);
+ }
+ var after=free-amountF-feeP-debtAmt;
+ return{A:A,st:st,mi:mi,H:H,live:live,low:low,free:free,room:room,afford:afford,manual:manual,stageBase:stageBase,base:base,fee:feeP,
   pct:pct,pctShown:inc>0?Math.round(amountF/inc*1000)/10:0,want:Math.round(inc*base/100),freeze:amountF,
   capped:pct<base,capGoal:capGoal,gap:gap,debtAmt:debtAmt,debtName:debtName,purpose:purpose,goalName:goalName,
   after:after,left:H,cm:st.months};
@@ -118,6 +143,7 @@ function planWhy(p,inc){
   L.push(["b","Мета — "+st.label+": "+money(st.next)+". Вже відкладено "+money(st.saved)+" ("+st.months.toFixed(1)+" міс.), не вистачає "+money(st.gap)+". Після заморожування буде "+money(st.saved+p.freeze)+" (≈"+Math.min(100,Math.round((st.saved+p.freeze)/st.next*100))+"% цієї мети)."]);
  }
  if(p.capGoal)L.push(["b","До мети лишилось "+money(Math.max(0,p.gap))+", тому більше заморожувати зараз не потрібно."]);
+ if(p.fee>0)L.push(["b","Комісія за переказ на рахунок подушки ("+feeRuleText()+") ≈ "+money(p.fee)+" списується додатково: з рахунку піде ≈ "+money(p.freeze+p.fee)+", а на подушку надійде "+money(p.freeze)+". Її враховано в тому, що має вистачити на життя."]);
  if(p.debtAmt>0)L.push(["b","Борги: спрямуйте ≈"+money(p.debtAmt)+" на «"+p.debtName+"» — це зменшує навантаження швидше, ніж накопичення."]);
  var days_=p.A.d>0?Math.floor(Math.max(0,p.after)/p.A.d):0;
  L.push([p.after>0?"g":"y","Після цього на життя лишається ≈"+money(Math.max(0,p.after))+(p.A.d>0?" — це ≈"+days_+" дн. за вашими середніми витратами":"")+"."]);
@@ -144,8 +170,10 @@ function modal(tx){
  var fromHtml="";
  if(cacc){
   var oacc=opAccounts(),srcId=(tx&&tx.accountId&&oacc.some(function(x){return x.id===tx.accountId;}))?tx.accountId:(oacc.slice().sort(function(x,y){return accountBalance(y.id)-accountBalance(x.id);})[0]||{}).id;
-  fromHtml='<div class="field" id="advFromBox"><label>З якого рахунку переказати на «'+esc(cacc.name)+'»</label><select id="advFrom">'+oacc.map(function(x){return'<option value="'+esc(x.id)+'"'+(x.id===srcId?" selected":"")+'>'+esc(x.name)+" — "+money(accountBalance(x.id))+"</option>";}).join("")+"</select></div>";
+  fromHtml='<div class="field" id="advFromBox"><label>З якого рахунку переказати на «'+esc(cacc.name)+'»</label><select id="advFrom" onchange="advFeeUpdate()">'+oacc.map(function(x){return'<option value="'+esc(x.id)+'"'+(x.id===srcId?" selected":"")+'>'+esc(x.name)+" — "+money(accountBalance(x.id))+"</option>";}).join("")+"</select></div>"+
+   '<div class="field" id="advFeeBox"><label>Комісія за переказ, ₴ (за правилом '+esc(feeRuleText())+'; можна змінити)</label><input id="advFee" type="number" step="0.01" min="0" oninput="window.advFeeEdited=true;advFeeUpdate()"><div class="small muted" id="advFeeLine" style="margin-top:4px"></div></div>';
  }
+ window.advFeeEdited=false;
  G("modal").style.display="flex";
  G("modalContent").innerHTML=
   "<h2>🧭 "+(tx?"Радник: надійшов дохід":"Заморозити кошти")+"</h2>"+
@@ -161,13 +189,24 @@ function modal(tx){
   '<button class="btn" onclick="closeModal()">Пізніше</button></div>';
  window.advPurposeChange();
 }
+window.advFeeUpdate=function(){
+ var fe=G("advFee"),ln=G("advFeeLine"),am=G("advAmt");if(!fe||!am)return;
+ var a=Number(String(am.value).replace(",","."))||0;
+ if(!window.advFeeEdited)fe.value=a>0?feeOf(a).toFixed(2):"";
+ var f=Math.max(0,Number(String(fe.value).replace(",","."))||0);
+ var from=G("advFrom"),acc=from&&from.value?account(from.value):null,ca=cushId()?account(cushId()):null;
+ if(ln)ln.textContent=a>0?("З рахунку"+(acc?" «"+acc.name+"»":"")+" буде списано "+money(a+f)+" ("+money(a)+" + комісія "+money(f)+"); на «"+(ca?ca.name:"подушку")+"» надійде "+money(a)+"."):"";
+};
 window.advPurposeChange=function(){
- var pu=G("advPurpose"),box=G("advFromBox"),btn=G("advFreezeBtn");if(!pu)return;
+ var pu=G("advPurpose"),box=G("advFromBox"),btn=G("advFreezeBtn"),fb=G("advFeeBox");if(!pu)return;
  var cush=(pu.value===P_CUSH&&cushId());
  if(box)box.style.display=cush?"":"none";
+ if(fb)fb.style.display=cush?"":"none";
+ if(cush)window.advFeeUpdate();
  if(btn)btn.textContent=cush?"🛟 Перевести на рахунок подушки":"❄️ Заморозити";
 };
 window.advAmtInput=function(){
+ if(typeof window.advFeeUpdate==="function")window.advFeeUpdate();
  var n=G("advPctNote"),v=Number(G("advAmt").value),i=window.__advInc;
  if(n)n.textContent=(i>0&&v>0)?"≈ "+(Math.round(v/i*1000)/10)+"% від цього доходу":"";
 };
@@ -200,17 +239,20 @@ function doFreeze(){
  var a=Number(G("advAmt").value),pu=G("advPurpose").value;
  if(!a||a<=0){alert("Введіть суму");return;}
  var free=totalBalance()-frozen();
- if(a>free+0.001&&!confirm("Сума більша за доступний залишок ("+money(Math.max(0,free))+"). Все одно заморозити?"))return;
+ var toCush=(pu===P_CUSH&&cushId()),fee0=0;
+ if(toCush){var fe=G("advFee");fee0=fe?Math.max(0,Number(String(fe.value).replace(",","."))||0):feeOf(a);}
+ if(a+fee0>free+0.001&&!confirm("Сума"+(fee0>0?" разом з комісією ("+money(a+fee0)+")":"")+" більша за доступний залишок ("+money(Math.max(0,free))+"). Все одно "+(toCush?"перевести":"заморозити")+"?"))return;
  var before=cState();
  if(pu===P_CUSH&&cushId()){ /* є окремий рахунок подушки: кошти реально переказуються на нього */
   var from=G("advFrom")?G("advFrom").value:"",ca=account(cushId());
   if(!from||!account(from)||from===cushId()){alert("Оберіть рахунок, з якого переказати кошти.");return;}
-  if(a>accountBalance(from)+0.001&&!confirm("На рахунку «"+account(from).name+"» лише "+money(Math.max(0,accountBalance(from)))+". Баланс стане від'ємним. Продовжити?"))return;
+  if(a+fee0>accountBalance(from)+0.001&&!confirm("На рахунку «"+account(from).name+"» лише "+money(Math.max(0,accountBalance(from)))+" (потрібно "+money(a+fee0)+"). Баланс стане від'ємним. Продовжити?"))return;
   var amtR=Math.round(a*100)/100;
   S.transactions.push({id:uid(),type:"transfer",amount:amtR,amt:amtR,date:today(),category:"Переказ",fromAccountId:from,toAccountId:cushId(),memo:"Фінансова подушка",group:"transfer"});
+  recordFee(from,fee0,"Комісія за переказ на рахунок подушки");
   markDirty();closeModal();refresh();
   cushMilestone(before);
-  spendToast("🛟 Переказано "+money(amtR)+" на рахунок «"+ca.name+"». Ці кошти більше не входять у загальний баланс.");
+  spendToast("🛟 Переказано "+money(amtR)+" на рахунок «"+ca.name+"»"+(fee0>0.004?"; комісія "+money(fee0)+" записана витратою":"")+". Ці кошти більше не входять у загальний баланс.");
   return;
  }
  fz().push({id:uid(),date:today(),amount:Math.round(a*100)/100,purpose:pu,active:true});
@@ -245,9 +287,36 @@ function cushAccUi(){
   sel.dataset.k=key;
  }
  if(document.activeElement!==sel)sel.value=cushId()||"";
+ var fp=G("advFeePct"),ff=G("advFeeFix"),r_=feeRule();
+ if(fp&&document.activeElement!==fp)fp.value=r_.pct;
+ if(ff&&document.activeElement!==ff)ff.value=r_.fix;
  var st=G("advCushAccInfo");
  if(st)st.textContent=cushId()?("Зараз на рахунку «"+account(cushId()).name+"»: "+money(accountBalance(cushId()))+". Ці кошти не входять у загальний баланс."):"";
 }
+window.advSaveFee=function(){
+ var p=Number(String(G("advFeePct").value).replace(",",".")),f=Number(String(G("advFeeFix").value).replace(",","."));
+ S.settings.cushFeePct=(isFinite(p)&&p>=0)?p:0;S.settings.cushFeeFix=(isFinite(f)&&f>=0)?f:0;
+ markDirty();refresh();
+};
+window.advFeeAddOpen=function(){
+ var id=cushId();if(!id){alert("Спершу оберіть рахунок для фінансової подушки.");return;}
+ var last=null;
+ S.transactions.forEach(function(t){if(t.type==="transfer"&&t.toAccountId===id&&(!last||t.date>=last.date))last=t;});
+ var accs=opAccounts(),def=(last&&accs.some(function(x){return x.id===last.fromAccountId;}))?last.fromAccountId:(accs[0]||{}).id;
+ G("modal").style.display="flex";
+ G("modalContent").innerHTML='<h2>➕ Записати комісію</h2>'+
+  '<div class="small muted" style="margin-bottom:10px;line-height:1.5">Це створить витрату в категорії «Комісії» на обраному рахунку, щоб баланс у програмі збігався з банком.'+(last?' Для останнього переказу на подушку ('+money(last.amount)+') за правилом '+esc(feeRuleText())+' виходить '+money(feeOf(last.amount))+'.':'')+'</div>'+
+  '<div class="field"><label>Сума комісії, ₴</label><input id="advFeeAmt" type="number" step="0.01" min="0" value="'+(last?feeOf(last.amount).toFixed(2):"")+'"></div>'+
+  '<div class="field"><label>З якого рахунку списано</label><select id="advFeeAcc">'+accs.map(function(x){return'<option value="'+esc(x.id)+'"'+(x.id===def?" selected":"")+'>'+esc(x.name)+" — "+money(accountBalance(x.id))+"</option>";}).join("")+'</select></div>'+
+  '<div class="row"><button class="btn green" onclick="advFeeAddDo()">💾 Записати</button><button class="btn" onclick="closeModal()">Скасувати</button></div>';
+};
+window.advFeeAddDo=function(){
+ var v=Number(String(G("advFeeAmt").value).replace(",",".")),from=G("advFeeAcc")?G("advFeeAcc").value:"";
+ if(!(v>0)||!from){alert("Вкажіть суму комісії та рахунок.");return;}
+ recordFee(from,v,"Комісія за переказ на рахунок подушки");
+ markDirty();closeModal();refresh();
+ spendToast("✅ Комісію "+money(v)+" записано витратою в категорії «Комісії».");
+};
 window.advSaveCushAcc=function(v){
  if(v)S.settings.cushAccId=v;else delete S.settings.cushAccId;
  S.settings.cushAccAuto=1;markDirty();refresh();
@@ -265,6 +334,7 @@ function cushMigrate(){ /* вже заморожену подушку перен
  G("modalContent").innerHTML='<h2>🛟 Перенести подушку на рахунок</h2>'+
   '<div class="small" style="margin-bottom:10px;line-height:1.5">Заморожено в подушці: <b>'+money(sum)+'</b>. Рахунок подушки «'+esc(ca.name)+'»: зараз <b>'+money(accountBalance(id))+'</b>. Переказом з обраного нижче рахунку я перенесу цю суму на «'+esc(ca.name)+'», а заморожені записи подушки зніму: гроші будуть уже на окремому рахунку й зникнуть із загального обліку.</div>'+
   '<div class="field"><label>З якого рахунку переказати</label><select id="advMigFrom">'+accs.map(function(a){return'<option value="'+esc(a.id)+'"'+(a.id===def.id?' selected':'')+'>'+esc(a.name)+' — '+money(accountBalance(a.id))+'</option>';}).join("")+'</select></div>'+
+  '<div class="field"><label>Комісія за переказ, ₴ (за правилом '+esc(feeRuleText())+'; якщо комісії немає — 0)</label><input id="advMigFee" type="number" step="0.01" min="0" value="'+feeOf(sum).toFixed(2)+'"></div>'+
   '<div class="row"><button class="btn green" onclick="advMigDo(1)">🛟 Перенести '+money(sum)+'</button></div>'+
   '<div class="row" style="margin-top:6px"><button class="btn cyan" onclick="advMigDo(0)">Гроші вже на цьому рахунку: лише зняти заморожене</button><button class="btn" onclick="closeModal()">Пізніше</button></div>';
 }
@@ -276,8 +346,10 @@ window.advMigDo=function(move){
  if(move){
   var from=G("advMigFrom")?G("advMigFrom").value:"";
   if(!from||!account(from)||from===id){alert("Оберіть рахунок, з якого переказати.");return;}
-  if(sum>accountBalance(from)+0.001&&!confirm("На рахунку «"+account(from).name+"» лише "+money(Math.max(0,accountBalance(from)))+". Баланс стане від'ємним. Продовжити?"))return;
+  var mf=G("advMigFee"),mfee=mf?Math.max(0,Number(String(mf.value).replace(",","."))||0):0;
+  if(sum+mfee>accountBalance(from)+0.001&&!confirm("На рахунку «"+account(from).name+"» лише "+money(Math.max(0,accountBalance(from)))+" (потрібно "+money(sum+mfee)+"). Баланс стане від'ємним. Продовжити?"))return;
   S.transactions.push({id:uid(),type:"transfer",amount:sum,amt:sum,date:today(),category:"Переказ",fromAccountId:from,toAccountId:id,memo:"Перенесення подушки на окремий рахунок",group:"transfer"});
+  recordFee(from,mfee,"Комісія за переказ на рахунок подушки");
  }
  list.forEach(function(f){f.active=false;f.released=today();f.migrated=true;});
  markDirty();closeModal();refresh();
@@ -427,7 +499,7 @@ function build(){
  P.settings=mk(
   '<div class="grid grid2"><div class="field" style="margin:0"><label>Відкладати з кожного доходу, % (порожньо = авто: за етапом подушки й тим, скільки лишається на життя)</label><input id="advPct" type="number" min="1" max="90" step="1"></div>'+
   '<div style="align-self:end"><button class="btn green" onclick="advSavePct()">💾 Зберегти</button></div></div>'+
-  '<div class="field" style="margin:14px 0 0"><label>Рахунок для фінансової подушки</label><select id="advCushAcc" onchange="advSaveCushAcc(this.value)"></select><div class="small muted" id="advCushAccInfo" style="margin-top:6px"></div><div class="small muted" style="margin-top:6px">Кошти на цьому рахунку не входять у загальний баланс, «Можна витратити сьогодні» та інші підрахунки; прогрес подушки рахується з його балансу. Коли ви підтверджуєте пропозицію радника, потрібна сума переказується на цей рахунок.</div></div>'+
+  '<div class="field" style="margin:14px 0 0"><label>Рахунок для фінансової подушки</label><select id="advCushAcc" onchange="advSaveCushAcc(this.value)"></select><div class="small muted" id="advCushAccInfo" style="margin-top:6px"></div><div class="grid grid2" style="margin-top:10px"><div class="field" style="margin:0"><label>Комісія за переказ, %</label><input id="advFeePct" type="number" step="0.01" min="0" onchange="advSaveFee()"></div><div class="field" style="margin:0"><label>+ фіксована, ₴</label><input id="advFeeFix" type="number" step="0.01" min="0" onchange="advSaveFee()"></div></div><button class="btn cyan smallBtn" style="margin-top:8px" onclick="advFeeAddOpen()">➕ Записати комісію, яку вже списали</button><div class="small muted" style="margin-top:6px">Кошти на цьому рахунку не входять у загальний баланс, «Можна витратити сьогодні» та інші підрахунки; прогрес подушки рахується з його балансу. Коли ви підтверджуєте пропозицію радника, потрібна сума переказується на цей рахунок.</div></div>'+
   '<div class="field" style="margin:14px 0 0"><label>Витрата із заморожених коштів</label><select id="advGuard" onchange="advSaveGuard(this.value)"><option value="ask">❓ Питати підтвердження (рекомендовано)</option><option value="block">🛑 Забороняти (заморожені кошти недоторкані)</option></select><div class="small muted" style="margin-top:6px">Якщо витрата більша за доступні кошти (баланс мінус заморожене), програма попередить. Після підтвердження потрібна сума автоматично розморожується: спершу цілі, потім вкладення, подушка в останню чергу.</div></div>'+
   '<div class="small muted" style="margin-top:10px">Радник працює локально: усі розрахунки робляться в застосунку, дані нікуди не передаються. Це орієнтири, а не індивідуальна фінансова чи інвестиційна консультація.</div>');
  var dt='<div class="small muted" style="line-height:1.7;margin-top:8px">';
@@ -1898,10 +1970,11 @@ window.addEventListener("load",function(){
 ========================================================= */
 (function(){
 "use strict";
-var APP_REV="3.1";
+var APP_REV="3.2";
 window.APP_REV=APP_REV;
 /* ЖУРНАЛ ЗМІН: з кожною новою версією додавайте запис ЗВЕРХУ */
 var CHANGELOG=[
+ ["3.2",["Комісія за переказ на рахунок подушки: за замовчуванням 1% + 5 ₴ (як у вас: 119,60 від 11 460 ₴); правило змінюється в налаштуваннях радника, а в діалозі переказу комісію можна відредагувати.","З рахунку списується сума + комісія, на подушку надходить сума; комісія записується окремою витратою в категорії «Комісії» і враховується в рекомендованій сумі (щоб лишилось на життя).","Кнопка «➕ Записати комісію, яку вже списали» дозволяє додати комісію за переказ, який ви зробили раніше."],"05.12.2026"],
  ["3.1",["Окремий рахунок для фінансової подушки (наприклад, «Моно Банк біла»): Налаштування радника → «Рахунок для фінансової подушки». Коли ви підтверджуєте пропозицію радника, потрібна сума переказується на цей рахунок.","Кошти на рахунку подушки не входять у загальний баланс, «Можна витратити сьогодні» та інші підрахунки; прогрес подушки рахується з балансу цього рахунку. У списках рахунків для звичайних доходів і витрат цей рахунок не пропонується.","Вже заморожену подушку можна одразу перенести на цей рахунок (переказом або, якщо гроші вже там, лише зняттям заморожування)."],"05.12.2026"],
  ["3.0",["Захист заморожених коштів тепер діє й коли ви збільшуєте суму вже збереженої витрати, підтверджуєте регулярний платіж або погашаєте борг. Програма так само попереджає, а після підтвердження автоматично розморожує потрібну суму (або забороняє, якщо обрано такий режим)."],"07.11.2026"],
  ["2.9",["Захист заморожених коштів: якщо витрата більша за доступні кошти (баланс мінус заморожене), програма попереджає, скільки з неї припадає на заморожене, і просить підтвердження. Після підтвердження потрібна сума автоматично розморожується (спершу цілі, потім вкладення, подушка в останню чергу).","У налаштуваннях радника можна обрати режим «Забороняти» — тоді заморожені кошти недоторкані.","Перевірка діє однаково для звичайної витрати, швидких кнопок на Головній і «⚡ Швидкого запису»."],"07.11.2026"],
@@ -1981,7 +2054,7 @@ var STEPS=[
  ["🔑","Активація за кодом пристрою","Якщо власник увімкнув захист, при першому запуску на новому пристрої з'являється екран «Програму не активовано» з кодом пристрою. Натисніть 📋, надішліть код власнику, вставте отриманий ключ і натисніть «Активувати». Код пристрою видно й пізніше: натисніть на номер версії в шапці. Після очищення даних сайту чи перевстановлення програми код зміниться, і потрібен новий ключ.","Налаштування"],
  ["🛟","Подушка та заморожування доходу","Фінансова подушка — це кошти, які ви заморозили в «Подушка безпеки»; залишки на рахунках не враховуються. Коли ви вносите дохід (у звичайній формі чи через «⚡ Швидкий запис»), одразу з'являється вікно радника: він пропонує, який відсоток цього доходу заморозити, і пояснює чому. Відсоток залежить від етапу подушки (до 1 міс. витрат — 20%, до 3 міс. — 15%, далі — 10%) та від того, щоб решти доходу вистачило на життя до наступного основного доходу за вашими середніми витратами; суму можна змінити прямо у вікні. Власний відсоток задається в «Радник і поради» → «Налаштування радника» (порожньо — рахує сам). Коли подушка досягає 1 місяця, 3 місяців і цілі, радник повідомляє про це й радить, що робити далі (борги, цілі, вкладення). Прогрес і пояснення також є в розділі «🛡️ Подушка».","Радник"],
  ["🔒","Захист заморожених коштів","Заморожені кошти не повинні йти у витрати. Якщо витрата більша за доступні кошти (баланс мінус заморожене), програма попередить і покаже, скільки з цієї суми припадає на заморожене. За замовчуванням вона питає підтвердження: якщо ви погоджуєтесь, потрібна сума автоматично розморожується (спершу цілі, потім вкладення, подушка в останню чергу). Режим можна змінити на «Забороняти»: Головна → Радник і поради → Налаштування радника → «Витрата із заморожених коштів». Перевірка однакова для звичайного внесення, кнопок швидкого додавання та «⚡ Швидкого запису», а також для збільшення суми при редагуванні витрати, підтвердження регулярних платежів і погашення боргів.","Радник"],
- ["🛟","Рахунок для фінансової подушки","Налаштування радника → «Рахунок для фінансової подушки»: оберіть окремий рахунок (наприклад, «Моно Банк біла»). Тоді, коли ви підтверджуєте пропозицію радника відкласти в подушку, потрібна сума переказується на цей рахунок (можна обрати, з якого саме). Кошти на рахунку подушки не входять у загальний баланс, «Можна витратити сьогодні» та інші підрахунки, а прогрес подушки рахується з його балансу. Сума, що вже була заморожена в подушці, переноситься на цей рахунок разом з вибором: через переказ або, якщо гроші вже там, лише зняттям заморожування. У розділі «Рахунки» цей рахунок має позначку 🛟. Щоб скористатися подушкою, зробіть переказ з нього кнопкою «🔁 Переказ». Не забудьте реально перевести гроші в банку.","Налаштування"]
+ ["🛟","Рахунок для фінансової подушки","Налаштування радника → «Рахунок для фінансової подушки»: оберіть окремий рахунок (наприклад, «Моно Банк біла»). Тоді, коли ви підтверджуєте пропозицію радника відкласти в подушку, потрібна сума переказується на цей рахунок (можна обрати, з якого саме). Кошти на рахунку подушки не входять у загальний баланс, «Можна витратити сьогодні» та інші підрахунки, а прогрес подушки рахується з його балансу. Сума, що вже була заморожена в подушці, переноситься на цей рахунок разом з вибором: через переказ або, якщо гроші вже там, лише зняттям заморожування. У розділі «Рахунки» цей рахунок має позначку 🛟. Щоб скористатися подушкою, зробіть переказ з нього кнопкою «🔁 Переказ». Не забудьте реально перевести гроші в банку. Комісія за такий переказ (за замовчуванням 1% + 5 ₴, можна змінити в налаштуваннях і прямо у вікні переказу) записується окремою витратою в категорії «Комісії», а потрібну суму радник враховує в тому, що має вистачити на життя. Якщо комісію вже списали, запишіть її кнопкою «➕ Записати комісію, яку вже списали» там само.","Налаштування"]
 ];
 function esc2(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
 function build(){
